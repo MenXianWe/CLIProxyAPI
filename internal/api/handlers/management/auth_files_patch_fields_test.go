@@ -162,3 +162,50 @@ func TestPatchAuthFileFields_HeadersEmptyMapIsNoop(t *testing.T) {
 		t.Fatalf("metadata.headers.X-Kee = %#v, want %q", got, "1")
 	}
 }
+
+func TestPatchAuthFileFields_UpdateTokenThreshold(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	gin.SetMode(gin.TestMode)
+
+	store := &memoryAuthStore{}
+	manager := coreauth.NewManager(store, nil, nil)
+	record := &coreauth.Auth{
+		ID:       "limit.json",
+		FileName: "limit.json",
+		Provider: "claude",
+		Attributes: map[string]string{
+			"path": "/tmp/limit.json",
+		},
+		Metadata: map[string]any{
+			"type": "claude",
+		},
+	}
+	if _, errRegister := manager.Register(context.Background(), record); errRegister != nil {
+		t.Fatalf("failed to register auth record: %v", errRegister)
+	}
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
+
+	body := `{"name":"limit.json","token_threshold":12345}`
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest(http.MethodPatch, "/v0/management/auth-files/fields", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	ctx.Request = req
+	h.PatchAuthFileFields(ctx)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d with body %s", http.StatusOK, rec.Code, rec.Body.String())
+	}
+
+	updated, ok := manager.GetByID("limit.json")
+	if !ok || updated == nil {
+		t.Fatalf("expected auth record to exist after patch")
+	}
+	if got, okMeta := updated.Metadata["token_threshold"].(int64); !okMeta || got != 12345 {
+		t.Fatalf("metadata.token_threshold = %#v, want int64(12345)", updated.Metadata["token_threshold"])
+	}
+	if got := updated.Attributes["token_threshold"]; got != "12345" {
+		t.Fatalf("attributes.token_threshold = %q, want %q", got, "12345")
+	}
+}

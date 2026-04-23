@@ -327,6 +327,32 @@ func (a *Auth) RequestRetryOverride() (int, bool) {
 	return 0, false
 }
 
+// TokenThreshold returns the per-credential token ceiling, when configured.
+// The value is read from metadata key "token_threshold" (or legacy "token-threshold"),
+// then from attributes using the same keys.
+func (a *Auth) TokenThreshold() (int64, bool) {
+	if a == nil {
+		return 0, false
+	}
+	for _, key := range []string{"token_threshold", "token-threshold"} {
+		if a.Metadata != nil {
+			if val, ok := a.Metadata[key]; ok {
+				if parsed, okParse := parseInt64Any(val); okParse && parsed > 0 {
+					return parsed, true
+				}
+			}
+		}
+		if a.Attributes != nil {
+			if val := strings.TrimSpace(a.Attributes[key]); val != "" {
+				if parsed, okParse := parseInt64Any(val); okParse && parsed > 0 {
+					return parsed, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
 func parseBoolAny(val any) (bool, bool) {
 	switch typed := val.(type) {
 	case bool:
@@ -355,27 +381,41 @@ func parseBoolAny(val any) (bool, bool) {
 }
 
 func parseIntAny(val any) (int, bool) {
+	parsed, ok := parseInt64Any(val)
+	if !ok {
+		return 0, false
+	}
+	return int(parsed), true
+}
+
+func parseInt64Any(val any) (int64, bool) {
 	switch typed := val.(type) {
 	case int:
-		return typed, true
+		return int64(typed), true
 	case int32:
-		return int(typed), true
+		return int64(typed), true
 	case int64:
-		return int(typed), true
+		return typed, true
+	case uint:
+		return int64(typed), true
+	case uint32:
+		return int64(typed), true
+	case uint64:
+		return int64(typed), true
 	case float64:
-		return int(typed), true
+		return int64(typed), true
 	case json.Number:
 		parsed, err := typed.Int64()
 		if err != nil {
 			return 0, false
 		}
-		return int(parsed), true
+		return parsed, true
 	case string:
 		trimmed := strings.TrimSpace(typed)
 		if trimmed == "" {
 			return 0, false
 		}
-		parsed, err := strconv.Atoi(trimmed)
+		parsed, err := strconv.ParseInt(trimmed, 10, 64)
 		if err != nil {
 			return 0, false
 		}

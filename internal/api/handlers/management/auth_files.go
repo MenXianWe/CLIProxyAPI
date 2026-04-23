@@ -30,6 +30,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v6/internal/usage"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/util"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v6/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v6/sdk/cliproxy/auth"
@@ -113,6 +114,28 @@ func parseLastRefreshValue(v any) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
+}
+
+func parseJSONInt64(v gjson.Result) (int64, bool) {
+	if !v.Exists() {
+		return 0, false
+	}
+	switch v.Type {
+	case gjson.Number:
+		return v.Int(), true
+	case gjson.String:
+		raw := strings.TrimSpace(v.String())
+		if raw == "" {
+			return 0, false
+		}
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return parsed, true
+	default:
+		return 0, false
+	}
 }
 
 func isWebUIRequest(c *gin.Context) bool {
@@ -348,6 +371,21 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context) {
 						fileData["note"] = trimmed
 					}
 				}
+				if tv := gjson.GetBytes(data, "token_threshold"); tv.Exists() {
+					if threshold, okParse := parseJSONInt64(tv); okParse && threshold > 0 {
+						fileData["token_threshold"] = threshold
+						fileData["token_used"] = int64(0)
+						fileData["token_remaining"] = threshold
+						fileData["token_threshold_reached"] = false
+					}
+				} else if tv := gjson.GetBytes(data, "token-threshold"); tv.Exists() {
+					if threshold, okParse := parseJSONInt64(tv); okParse && threshold > 0 {
+						fileData["token_threshold"] = threshold
+						fileData["token_used"] = int64(0)
+						fileData["token_remaining"] = threshold
+						fileData["token_threshold_reached"] = false
+					}
+				}
 			}
 
 			files = append(files, fileData)
@@ -411,6 +449,26 @@ func (h *Handler) buildAuthFileEntry(auth *coreauth.Auth) gin.H {
 	}
 	if !auth.NextRetryAfter.IsZero() {
 		entry["next_retry_after"] = auth.NextRetryAfter
+	}
+	usageStats := h.usageStats
+	if usageStats == nil {
+		usageStats = usage.GetRequestStatistics()
+	}
+	if usageStats != nil {
+		entry["token_used"] = usageStats.TokensForAuth(auth.ID, auth.Index)
+	}
+	if threshold, okThreshold := auth.TokenThreshold(); okThreshold && threshold > 0 {
+		used := int64(0)
+		if usageStats != nil {
+			used = usageStats.TokensForAuth(auth.ID, auth.Index)
+		}
+		remaining := threshold - used
+		if remaining < 0 {
+			remaining = 0
+		}
+		entry["token_threshold"] = threshold
+		entry["token_remaining"] = remaining
+		entry["token_threshold_reached"] = used >= threshold
 	}
 	if path != "" {
 		entry["path"] = path
@@ -1118,7 +1176,7 @@ func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "disabled": *req.Disabled})
 }
 
-// PatchAuthFileFields updates editable fields (prefix, proxy_url, headers, priority, note) of an auth file.
+// PatchAuthFileFields updates editable fields (prefix, proxy_url, headers, priority, note, token_threshold) of an auth file.
 func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 	if h.authManager == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
@@ -1126,12 +1184,13 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 	}
 
 	var req struct {
-		Name     string            `json:"name"`
-		Prefix   *string           `json:"prefix"`
-		ProxyURL *string           `json:"proxy_url"`
-		Headers  map[string]string `json:"headers"`
-		Priority *int              `json:"priority"`
-		Note     *string           `json:"note"`
+		Name           string            `json:"name"`
+		Prefix         *string           `json:"prefix"`
+		ProxyURL       *string           `json:"proxy_url"`
+		Headers        map[string]string `json:"headers"`
+		Priority       *int              `json:"priority"`
+		Note           *string           `json:"note"`
+		TokenThreshold *int64            `json:"token_threshold"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
@@ -1294,6 +1353,22 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 				targetAuth.Metadata["note"] = trimmedNote
 				targetAuth.Attributes["note"] = trimmedNote
 			}
+		}
+		changed = true
+	}
+	if req.TokenThreshold != nil {
+		if targetAuth.Metadata == nil {
+			targetAuth.Metadata = make(map[string]any)
+		}
+		if targetAuth.Attributes == nil {
+			targetAuth.Attributes = make(map[string]string)
+		}
+		if *req.TokenThreshold <= 0 {
+			delete(targetAuth.Metadata, "token_threshold")
+			delete(targetAuth.Attributes, "token_threshold")
+		} else {
+			targetAuth.Metadata["token_threshold"] = *req.TokenThreshold
+			targetAuth.Attributes["token_threshold"] = strconv.FormatInt(*req.TokenThreshold, 10)
 		}
 		changed = true
 	}

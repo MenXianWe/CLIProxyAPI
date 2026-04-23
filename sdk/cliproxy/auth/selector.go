@@ -20,6 +20,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/thinking"
+	internalusage "github.com/router-for-me/CLIProxyAPI/v6/internal/usage"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v6/sdk/cliproxy/executor"
 )
 
@@ -41,8 +42,13 @@ const (
 	blockReasonNone blockReason = iota
 	blockReasonCooldown
 	blockReasonDisabled
+	blockReasonTokenThreshold
 	blockReasonOther
 )
+
+var authTokenUsageLookup = func(authID, authIndex string) int64 {
+	return internalusage.GetRequestStatistics().TokensForAuth(authID, authIndex)
+}
 
 type modelCooldownError struct {
 	model    string
@@ -197,7 +203,7 @@ func preferCodexWebsocketAuths(ctx context.Context, provider string, available [
 	return available
 }
 
-func collectAvailableByPriority(auths []*Auth, model string, now time.Time) (available map[int][]*Auth, cooldownCount int, earliest time.Time) {
+func collectAvailableByPriority(auths []*Auth, model string, now time.Time) (available map[int][]*Auth, cooldownCount int, thresholdCount int, earliest time.Time) {
 	available = make(map[int][]*Auth)
 	for i := 0; i < len(auths); i++ {
 		candidate := auths[i]
@@ -212,9 +218,13 @@ func collectAvailableByPriority(auths []*Auth, model string, now time.Time) (ava
 			if !next.IsZero() && (earliest.IsZero() || next.Before(earliest)) {
 				earliest = next
 			}
+			continue
+		}
+		if reason == blockReasonTokenThreshold {
+			thresholdCount++
 		}
 	}
-	return available, cooldownCount, earliest
+	return available, cooldownCount, thresholdCount, earliest
 }
 
 func getAvailableAuths(auths []*Auth, provider, model string, now time.Time) ([]*Auth, error) {
@@ -222,7 +232,7 @@ func getAvailableAuths(auths []*Auth, provider, model string, now time.Time) ([]
 		return nil, &Error{Code: "auth_not_found", Message: "no auth candidates"}
 	}
 
-	availableByPriority, cooldownCount, earliest := collectAvailableByPriority(auths, model, now)
+	availableByPriority, cooldownCount, thresholdCount, earliest := collectAvailableByPriority(auths, model, now)
 	if len(availableByPriority) == 0 {
 		if cooldownCount == len(auths) && !earliest.IsZero() {
 			providerForError := provider
@@ -234,6 +244,13 @@ func getAvailableAuths(auths []*Auth, provider, model string, now time.Time) ([]
 				resetIn = 0
 			}
 			return nil, newModelCooldownError(model, providerForError, resetIn)
+		}
+		if thresholdCount == len(auths) {
+			return nil, &Error{
+				Code:       "auth_token_threshold_exceeded",
+				Message:    "all auth credentials reached token threshold",
+				HTTPStatus: http.StatusTooManyRequests,
+			}
 		}
 		return nil, &Error{Code: "auth_unavailable", Message: "no auth available"}
 	}
@@ -375,6 +392,9 @@ func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, block
 	if auth.Disabled || auth.Status == StatusDisabled {
 		return true, blockReasonDisabled, time.Time{}
 	}
+	if authTokenThresholdExceeded(auth) {
+		return true, blockReasonTokenThreshold, time.Time{}
+	}
 	if model != "" {
 		if len(auth.ModelStates) > 0 {
 			state, ok := auth.ModelStates[model]
@@ -425,6 +445,22 @@ func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, block
 		return true, blockReasonOther, next
 	}
 	return false, blockReasonNone, time.Time{}
+}
+
+func authTokenThresholdExceeded(auth *Auth) bool {
+	if auth == nil {
+		return false
+	}
+	limit, ok := auth.TokenThreshold()
+	if !ok || limit <= 0 {
+		return false
+	}
+	authID := strings.TrimSpace(auth.ID)
+	authIndex := strings.TrimSpace(auth.EnsureIndex())
+	if authID == "" && authIndex == "" {
+		return false
+	}
+	return authTokenUsageLookup(authID, authIndex) >= limit
 }
 
 // sessionPattern matches Claude Code user_id format:

@@ -94,3 +94,26 @@ func TestRequestStatisticsMergeSnapshotDedupIgnoresLatency(t *testing.T) {
 		t.Fatalf("details len = %d, want 1", len(details))
 	}
 }
+
+func TestRequestStatisticsTokensForAuth(t *testing.T) {
+	stats := NewRequestStatistics()
+	stats.Record(context.Background(), coreusage.Record{
+		APIKey:    "test-key",
+		Model:     "gpt-5.4",
+		AuthID:    "auth-a",
+		AuthIndex: "idx-a",
+		Detail: coreusage.Detail{
+			TotalTokens: 42,
+		},
+	})
+
+	if got := stats.TokensForAuth("auth-a", ""); got != 42 {
+		t.Fatalf("TokensForAuth(auth-a) = %d, want 42", got)
+	}
+	if got := stats.TokensForAuth("", "idx-a"); got != 42 {
+		t.Fatalf("TokensForAuth(idx-a) = %d, want 42", got)
+	}
+	if got := stats.TokensForAuth("auth-a", "idx-a"); got != 42 {
+		t.Fatalf("TokensForAuth(auth-a, idx-a) = %d, want 42", got)
+	}
+}

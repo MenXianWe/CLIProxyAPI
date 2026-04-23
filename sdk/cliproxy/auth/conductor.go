@@ -604,6 +604,7 @@ func (m *Manager) availableAuthsForRouteModel(auths []*Auth, provider, routeMode
 
 	availableByPriority := make(map[int][]*Auth)
 	cooldownCount := 0
+	thresholdCount := 0
 	var earliest time.Time
 	for _, candidate := range auths {
 		checkModel := m.selectionModelForAuth(candidate, routeModel)
@@ -618,6 +619,10 @@ func (m *Manager) availableAuthsForRouteModel(auths []*Auth, provider, routeMode
 			if !next.IsZero() && (earliest.IsZero() || next.Before(earliest)) {
 				earliest = next
 			}
+			continue
+		}
+		if reason == blockReasonTokenThreshold {
+			thresholdCount++
 		}
 	}
 
@@ -632,6 +637,13 @@ func (m *Manager) availableAuthsForRouteModel(auths []*Auth, provider, routeMode
 				resetIn = 0
 			}
 			return nil, newModelCooldownError(routeModel, providerForError, resetIn)
+		}
+		if thresholdCount == len(auths) {
+			return nil, &Error{
+				Code:       "auth_token_threshold_exceeded",
+				Message:    "all auth credentials reached token threshold",
+				HTTPStatus: http.StatusTooManyRequests,
+			}
 		}
 		return nil, &Error{Code: "auth_unavailable", Message: "no auth available"}
 	}
@@ -2581,7 +2593,27 @@ func (m *Manager) useSchedulerFastPath() bool {
 	if m == nil || m.scheduler == nil {
 		return false
 	}
-	return isBuiltInSelector(m.selector)
+	if !isBuiltInSelector(m.selector) {
+		return false
+	}
+	return !m.hasTokenThresholdAuths()
+}
+
+func (m *Manager) hasTokenThresholdAuths() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, auth := range m.auths {
+		if auth == nil {
+			continue
+		}
+		if _, ok := auth.TokenThreshold(); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func shouldRetrySchedulerPick(err error) bool {

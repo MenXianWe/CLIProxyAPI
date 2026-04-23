@@ -71,6 +71,8 @@ type RequestStatistics struct {
 	requestsByHour map[int]int64
 	tokensByDay    map[string]int64
 	tokensByHour   map[int]int64
+	tokensByAuthID map[string]int64
+	tokensByIndex  map[string]int64
 }
 
 // apiStats holds aggregated metrics for a single API key.
@@ -92,6 +94,7 @@ type RequestDetail struct {
 	Timestamp time.Time  `json:"timestamp"`
 	LatencyMs int64      `json:"latency_ms"`
 	Source    string     `json:"source"`
+	AuthID    string     `json:"auth_id,omitempty"`
 	AuthIndex string     `json:"auth_index"`
 	Tokens    TokenStats `json:"tokens"`
 	Failed    bool       `json:"failed"`
@@ -148,6 +151,8 @@ func NewRequestStatistics() *RequestStatistics {
 		requestsByHour: make(map[int]int64),
 		tokensByDay:    make(map[string]int64),
 		tokensByHour:   make(map[int]int64),
+		tokensByAuthID: make(map[string]int64),
+		tokensByIndex:  make(map[string]int64),
 	}
 }
 
@@ -178,6 +183,8 @@ func (s *RequestStatistics) Record(ctx context.Context, record coreusage.Record)
 	if modelName == "" {
 		modelName = "unknown"
 	}
+	authID := strings.TrimSpace(record.AuthID)
+	authIndex := strings.TrimSpace(record.AuthIndex)
 	dayKey := timestamp.Format("2006-01-02")
 	hourKey := timestamp.Hour()
 
@@ -201,10 +208,18 @@ func (s *RequestStatistics) Record(ctx context.Context, record coreusage.Record)
 		Timestamp: timestamp,
 		LatencyMs: normaliseLatency(record.Latency),
 		Source:    record.Source,
-		AuthIndex: record.AuthIndex,
+		AuthID:    authID,
+		AuthIndex: authIndex,
 		Tokens:    detail,
 		Failed:    failed,
 	})
+
+	if authID != "" {
+		s.tokensByAuthID[authID] += totalTokens
+	}
+	if authIndex != "" {
+		s.tokensByIndex[authIndex] += totalTokens
+	}
 
 	s.requestsByDay[dayKey]++
 	s.requestsByHour[hourKey]++
@@ -282,6 +297,33 @@ func (s *RequestStatistics) Snapshot() StatisticsSnapshot {
 	}
 
 	return result
+}
+
+// TokensForAuth returns aggregated token usage for one auth identity.
+// It prefers auth ID when available and falls back to auth index.
+func (s *RequestStatistics) TokensForAuth(authID, authIndex string) int64 {
+	if s == nil {
+		return 0
+	}
+	authID = strings.TrimSpace(authID)
+	authIndex = strings.TrimSpace(authIndex)
+	if authID == "" && authIndex == "" {
+		return 0
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	total := int64(0)
+	if authID != "" {
+		total = s.tokensByAuthID[authID]
+	}
+	if authIndex != "" {
+		if v := s.tokensByIndex[authIndex]; v > total {
+			total = v
+		}
+	}
+	return total
 }
 
 type MergeResult struct {
@@ -378,17 +420,27 @@ func (s *RequestStatistics) recordImported(apiName, modelName string, stats *api
 	s.requestsByHour[hourKey]++
 	s.tokensByDay[dayKey] += totalTokens
 	s.tokensByHour[hourKey] += totalTokens
+
+	authID := strings.TrimSpace(detail.AuthID)
+	authIndex := strings.TrimSpace(detail.AuthIndex)
+	if authID != "" {
+		s.tokensByAuthID[authID] += totalTokens
+	}
+	if authIndex != "" {
+		s.tokensByIndex[authIndex] += totalTokens
+	}
 }
 
 func dedupKey(apiName, modelName string, detail RequestDetail) string {
 	timestamp := detail.Timestamp.UTC().Format(time.RFC3339Nano)
 	tokens := normaliseTokenStats(detail.Tokens)
 	return fmt.Sprintf(
-		"%s|%s|%s|%s|%s|%t|%d|%d|%d|%d|%d",
+		"%s|%s|%s|%s|%s|%s|%t|%d|%d|%d|%d|%d",
 		apiName,
 		modelName,
 		timestamp,
 		detail.Source,
+		detail.AuthID,
 		detail.AuthIndex,
 		detail.Failed,
 		tokens.InputTokens,

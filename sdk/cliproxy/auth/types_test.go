@@ -96,3 +96,34 @@ func TestEnsureIndexUsesCredentialIdentity(t *testing.T) {
 		t.Fatalf("duplicate config entries should be separated by source-derived seed, got %q", geminiIndex)
 	}
 }
+
+func TestTokenThreshold(t *testing.T) {
+	t.Parallel()
+
+	authWithMeta := &Auth{
+		Metadata: map[string]any{
+			"token_threshold": float64(1200),
+		},
+	}
+	if got, ok := authWithMeta.TokenThreshold(); !ok || got != 1200 {
+		t.Fatalf("TokenThreshold() = (%d, %v), want (1200, true)", got, ok)
+	}
+
+	authWithAttr := &Auth{
+		Attributes: map[string]string{
+			"token-threshold": "3000",
+		},
+	}
+	if got, ok := authWithAttr.TokenThreshold(); !ok || got != 3000 {
+		t.Fatalf("TokenThreshold() = (%d, %v), want (3000, true)", got, ok)
+	}
+
+	authWithoutLimit := &Auth{
+		Metadata: map[string]any{
+			"token_threshold": 0,
+		},
+	}
+	if _, ok := authWithoutLimit.TokenThreshold(); ok {
+		t.Fatalf("TokenThreshold() should be unset when value <= 0")
+	}
+}
