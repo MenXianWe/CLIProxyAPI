@@ -147,3 +147,43 @@ func TestLookupModelInfoReturnsCloneForStaticDefinitions(t *testing.T) {
 		t.Fatalf("expected static lookup clone, got %+v", second)
 	}
 }
+
+func TestGetModelProvidersFallbackUsesClientBindings(t *testing.T) {
+	r := newTestModelRegistry()
+	r.RegisterClient("client-1", "openai", []*ModelInfo{{
+		ID:          "m1",
+		DisplayName: "Model One",
+		Type:        "openai",
+	}})
+
+	r.mutex.Lock()
+	if registration, ok := r.models["m1"]; ok && registration != nil {
+		registration.Providers = nil
+	}
+	r.mutex.Unlock()
+
+	providers := r.GetModelProviders("m1")
+	if len(providers) != 1 || providers[0] != "openai" {
+		t.Fatalf("expected fallback provider [openai], got %v", providers)
+	}
+
+	models := r.GetAvailableModels("openai")
+	if len(models) != 1 {
+		t.Fatalf("expected model to remain visible with fallback provider binding, got %d", len(models))
+	}
+}
+
+func TestGetAvailableModelsSkipsProviderlessModels(t *testing.T) {
+	r := newTestModelRegistry()
+	r.RegisterClient("client-1", "openai", []*ModelInfo{{ID: "m1", Type: "openai"}})
+
+	// Simulate provider metadata dropping out for an existing client/model snapshot.
+	r.RegisterClient("client-1", "", []*ModelInfo{{ID: "m1", Type: "openai"}})
+
+	if providers := r.GetModelProviders("m1"); len(providers) != 0 {
+		t.Fatalf("expected no routable providers, got %v", providers)
+	}
+	if models := r.GetAvailableModels("openai"); len(models) != 0 {
+		t.Fatalf("expected providerless model to be hidden, got %d", len(models))
+	}
+}

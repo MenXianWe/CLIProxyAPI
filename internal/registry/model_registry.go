@@ -749,6 +749,60 @@ func (r *ModelRegistry) ClientSupportsModel(clientID, modelID string) bool {
 	return false
 }
 
+func modelIDsEqual(a, b string) bool {
+	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+}
+
+// modelProviderCountsLocked returns provider availability counts for modelID.
+// It prefers the registration snapshot and falls back to client bindings when
+// the provider map is unexpectedly empty.
+func (r *ModelRegistry) modelProviderCountsLocked(modelID string, registration *ModelRegistration) map[string]int {
+	providerCounts := make(map[string]int)
+
+	if registration != nil && registration.Providers != nil {
+		for provider, count := range registration.Providers {
+			provider = strings.ToLower(strings.TrimSpace(provider))
+			if provider == "" || count <= 0 {
+				continue
+			}
+			providerCounts[provider] += count
+		}
+	}
+	if len(providerCounts) > 0 {
+		return providerCounts
+	}
+
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return nil
+	}
+
+	for clientID, modelIDs := range r.clientModels {
+		if len(modelIDs) == 0 {
+			continue
+		}
+		provider := strings.ToLower(strings.TrimSpace(r.clientProviders[clientID]))
+		if provider == "" {
+			continue
+		}
+
+		matches := 0
+		for _, candidate := range modelIDs {
+			if modelIDsEqual(candidate, modelID) {
+				matches++
+			}
+		}
+		if matches > 0 {
+			providerCounts[provider] += matches
+		}
+	}
+
+	if len(providerCounts) == 0 {
+		return nil
+	}
+	return providerCounts
+}
+
 // GetAvailableModels returns all models that have at least one available client
 // Parameters:
 //   - handlerType: The handler type to filter models for (e.g., "openai", "claude", "gemini")
@@ -787,7 +841,13 @@ func (r *ModelRegistry) buildAvailableModelsLocked(handlerType string, now time.
 	models := make([]map[string]any, 0, len(r.models))
 	var expiresAt time.Time
 
-	for _, registration := range r.models {
+	for modelID, registration := range r.models {
+		// Keep list visibility consistent with request routing:
+		// only expose models that can resolve to at least one provider.
+		if len(r.modelProviderCountsLocked(modelID, registration)) == 0 {
+			continue
+		}
+
 		availableClients := registration.Count
 
 		expiredClients := 0
@@ -1037,7 +1097,7 @@ func (r *ModelRegistry) GetModelProviders(modelID string) []string {
 	defer r.mutex.RUnlock()
 
 	registration, exists := r.models[modelID]
-	if !exists || registration == nil || len(registration.Providers) == 0 {
+	if !exists || registration == nil {
 		return nil
 	}
 
@@ -1045,7 +1105,11 @@ func (r *ModelRegistry) GetModelProviders(modelID string) []string {
 		name  string
 		count int
 	}
-	providers := make([]providerCount, 0, len(registration.Providers))
+	providerCounts := r.modelProviderCountsLocked(modelID, registration)
+	if len(providerCounts) == 0 {
+		return nil
+	}
+	providers := make([]providerCount, 0, len(providerCounts))
 	// suspendedByProvider := make(map[string]int)
 	// if registration.SuspendedClients != nil {
 	// 	for clientID := range registration.SuspendedClients {
@@ -1054,7 +1118,7 @@ func (r *ModelRegistry) GetModelProviders(modelID string) []string {
 	// 		}
 	// 	}
 	// }
-	for name, count := range registration.Providers {
+	for name, count := range providerCounts {
 		if count <= 0 {
 			continue
 		}

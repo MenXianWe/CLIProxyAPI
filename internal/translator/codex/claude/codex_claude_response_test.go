@@ -8,6 +8,19 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func collectSSEDataEvents(outputs [][]byte) []gjson.Result {
+	events := make([]gjson.Result, 0, len(outputs))
+	for _, out := range outputs {
+		for _, line := range strings.Split(string(out), "\n") {
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			events = append(events, gjson.Parse(strings.TrimPrefix(line, "data: ")))
+		}
+	}
+	return events
+}
+
 func TestConvertCodexResponseToClaude_StreamThinkingIncludesSignature(t *testing.T) {
 	ctx := context.Background()
 	originalRequest := []byte(`{"messages":[]}`)
@@ -240,6 +253,116 @@ func TestConvertCodexResponseToClaude_StreamThinkingUsesEarlyCapturedSignatureWh
 
 	if signatureDeltaCount != 1 {
 		t.Fatalf("expected signature_delta from early-captured signature, got %d", signatureDeltaCount)
+	}
+}
+
+func TestConvertCodexResponseToClaude_StreamThinkingDeltaWithoutPartAddedAutoStartsBlock(t *testing.T) {
+	ctx := context.Background()
+	originalRequest := []byte(`{"messages":[]}`)
+	var param any
+
+	chunks := [][]byte{
+		[]byte("data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"let me think\"}"),
+		[]byte("data: {\"type\":\"response.reasoning_summary_part.done\"}"),
+		[]byte("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}"),
+	}
+
+	var outputs [][]byte
+	for _, chunk := range chunks {
+		outputs = append(outputs, ConvertCodexResponseToClaude(ctx, "", originalRequest, nil, chunk, &param)...)
+	}
+
+	events := collectSSEDataEvents(outputs)
+	startPos := -1
+	deltaPos := -1
+	stopPos := -1
+	var startIndex int64 = -1
+
+	for i, e := range events {
+		switch e.Get("type").String() {
+		case "content_block_start":
+			if e.Get("content_block.type").String() == "thinking" && startPos == -1 {
+				startPos = i
+				startIndex = e.Get("index").Int()
+			}
+		case "content_block_delta":
+			if e.Get("delta.type").String() == "thinking_delta" && deltaPos == -1 {
+				deltaPos = i
+				if got := e.Get("index").Int(); got != startIndex && startIndex != -1 {
+					t.Fatalf("thinking delta index mismatch: got %d want %d", got, startIndex)
+				}
+			}
+		case "content_block_stop":
+			if stopPos == -1 {
+				stopPos = i
+			}
+		}
+	}
+
+	if startPos == -1 {
+		t.Fatal("expected thinking content_block_start when delta arrives first")
+	}
+	if deltaPos == -1 {
+		t.Fatal("expected thinking content_block_delta")
+	}
+	if stopPos == -1 {
+		t.Fatal("expected thinking content_block_stop to be emitted")
+	}
+	if startPos > deltaPos {
+		t.Fatalf("thinking start must be emitted before thinking delta, start=%d delta=%d", startPos, deltaPos)
+	}
+}
+
+func TestConvertCodexResponseToClaude_StreamThinkingDeltaAfterTextDeltaClosesTextFirst(t *testing.T) {
+	ctx := context.Background()
+	originalRequest := []byte(`{"messages":[]}`)
+	var param any
+
+	chunks := [][]byte{
+		[]byte("data: {\"type\":\"response.content_part.added\"}"),
+		[]byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}"),
+		[]byte("data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"internal\"}"),
+	}
+
+	var outputs [][]byte
+	for _, chunk := range chunks {
+		outputs = append(outputs, ConvertCodexResponseToClaude(ctx, "", originalRequest, nil, chunk, &param)...)
+	}
+
+	events := collectSSEDataEvents(outputs)
+	textStopPos := -1
+	thinkingStartPos := -1
+	thinkingDeltaPos := -1
+
+	for i, e := range events {
+		if e.Get("type").String() == "content_block_stop" && e.Get("index").Int() == 0 && textStopPos == -1 {
+			textStopPos = i
+		}
+		if e.Get("type").String() == "content_block_start" && e.Get("content_block.type").String() == "thinking" && thinkingStartPos == -1 {
+			thinkingStartPos = i
+			if got := e.Get("index").Int(); got != 1 {
+				t.Fatalf("expected thinking block to open at next index after text stop, got %d", got)
+			}
+		}
+		if e.Get("type").String() == "content_block_delta" && e.Get("delta.type").String() == "thinking_delta" && thinkingDeltaPos == -1 {
+			thinkingDeltaPos = i
+			if got := e.Get("index").Int(); got != 1 {
+				t.Fatalf("expected thinking delta index=1 after text block, got %d", got)
+			}
+		}
+	}
+
+	if textStopPos == -1 {
+		t.Fatal("expected text block to be closed before switching to thinking")
+	}
+	if thinkingStartPos == -1 {
+		t.Fatal("expected thinking block start")
+	}
+	if thinkingDeltaPos == -1 {
+		t.Fatal("expected thinking delta")
+	}
+	if textStopPos > thinkingStartPos || thinkingStartPos > thinkingDeltaPos {
+		t.Fatalf("expected order text_stop -> thinking_start -> thinking_delta, got %d -> %d -> %d", textStopPos, thinkingStartPos, thinkingDeltaPos)
 	}
 }
 

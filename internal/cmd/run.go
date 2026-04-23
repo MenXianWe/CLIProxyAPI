@@ -16,6 +16,8 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+const localKeepAliveIdleTimeout = 90 * time.Second
+
 // StartService builds and runs the proxy service using the exported SDK.
 // It creates a new proxy service instance, sets up signal handling for graceful shutdown,
 // and starts the service with the provided configuration.
@@ -35,11 +37,10 @@ func StartService(cfg *config.Config, configPath string, localPassword string) {
 
 	runCtx := ctxSignal
 	if localPassword != "" {
-		var keepAliveCancel context.CancelFunc
-		runCtx, keepAliveCancel = context.WithCancel(ctxSignal)
-		builder = builder.WithServerOptions(api.WithKeepAliveEndpoint(10*time.Second, func() {
-			log.Warn("keep-alive endpoint idle for 10s, shutting down")
-			keepAliveCancel()
+		builder = builder.WithServerOptions(api.WithKeepAliveEndpoint(localKeepAliveIdleTimeout, func() {
+			// Keep service alive even when EasyCLI keep-alive is temporarily interrupted
+			// (for example during VPN global mode/node switch).
+			log.Warnf("keep-alive endpoint idle for %s, service remains running", localKeepAliveIdleTimeout)
 		}))
 	}
 

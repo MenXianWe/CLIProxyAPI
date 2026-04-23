@@ -67,7 +67,7 @@ func ConvertCodexResponseToClaude(_ context.Context, _ string, originalRequestRa
 	params := (*param).(*ConvertCodexResponseToClaudeParams)
 	if params.ThinkingBlockOpen && params.ThinkingStopPending {
 		switch rootResult.Get("type").String() {
-		case "response.content_part.added", "response.completed":
+		case "response.content_part.added", "response.output_text.delta", "response.completed":
 			output = append(output, finalizeCodexThinkingBlock(params)...)
 		}
 	}
@@ -83,16 +83,9 @@ func ConvertCodexResponseToClaude(_ context.Context, _ string, originalRequestRa
 
 		output = translatorcommon.AppendSSEEventBytes(output, "message_start", template, 2)
 	} else if typeStr == "response.reasoning_summary_part.added" {
-		if params.ThinkingBlockOpen && params.ThinkingStopPending {
-			output = append(output, finalizeCodexThinkingBlock(params)...)
-		}
-		template = []byte(`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`)
-		template, _ = sjson.SetBytes(template, "index", params.BlockIndex)
-		params.ThinkingBlockOpen = true
-		params.ThinkingStopPending = false
-
-		output = translatorcommon.AppendSSEEventBytes(output, "content_block_start", template, 2)
+		output = ensureCodexThinkingBlockOpen(params, output)
 	} else if typeStr == "response.reasoning_summary_text.delta" {
+		output = ensureCodexThinkingBlockOpen(params, output)
 		template = []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}`)
 		template, _ = sjson.SetBytes(template, "index", params.BlockIndex)
 		template, _ = sjson.SetBytes(template, "delta.thinking", rootResult.Get("delta").String())
@@ -104,13 +97,10 @@ func ConvertCodexResponseToClaude(_ context.Context, _ string, originalRequestRa
 			output = append(output, finalizeCodexThinkingBlock(params)...)
 		}
 	} else if typeStr == "response.content_part.added" {
-		template = []byte(`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
-		template, _ = sjson.SetBytes(template, "index", params.BlockIndex)
-		params.TextBlockOpen = true
-
-		output = translatorcommon.AppendSSEEventBytes(output, "content_block_start", template, 2)
+		output = ensureCodexTextBlockOpen(params, output)
 	} else if typeStr == "response.output_text.delta" {
 		params.HasTextDelta = true
+		output = ensureCodexTextBlockOpen(params, output)
 		template = []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}`)
 		template, _ = sjson.SetBytes(template, "index", params.BlockIndex)
 		template, _ = sjson.SetBytes(template, "delta.text", rootResult.Get("delta").String())
@@ -148,6 +138,7 @@ func ConvertCodexResponseToClaude(_ context.Context, _ string, originalRequestRa
 		itemType := itemResult.Get("type").String()
 		if itemType == "function_call" {
 			output = append(output, finalizeCodexThinkingBlock(params)...)
+			output = closeCodexTextBlockIfOpen(params, output)
 			params.HasToolCall = true
 			params.HasReceivedArgumentsDelta = false
 			template = []byte(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"","name":"","input":{}}}`)
@@ -435,6 +426,48 @@ func buildReverseMapFromClaudeOriginalShortToOriginal(original []byte) map[strin
 
 func ClaudeTokenCount(_ context.Context, count int64) []byte {
 	return translatorcommon.ClaudeInputTokensJSON(count)
+}
+
+func ensureCodexThinkingBlockOpen(params *ConvertCodexResponseToClaudeParams, output []byte) []byte {
+	if params.ThinkingBlockOpen && !params.ThinkingStopPending {
+		return output
+	}
+	if params.ThinkingBlockOpen && params.ThinkingStopPending {
+		output = append(output, finalizeCodexThinkingBlock(params)...)
+	}
+	output = closeCodexTextBlockIfOpen(params, output)
+
+	contentBlockStart := []byte(`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`)
+	contentBlockStart, _ = sjson.SetBytes(contentBlockStart, "index", params.BlockIndex)
+	output = translatorcommon.AppendSSEEventBytes(output, "content_block_start", contentBlockStart, 2)
+	params.ThinkingBlockOpen = true
+	params.ThinkingStopPending = false
+	return output
+}
+
+func ensureCodexTextBlockOpen(params *ConvertCodexResponseToClaudeParams, output []byte) []byte {
+	if params.TextBlockOpen {
+		return output
+	}
+	output = append(output, finalizeCodexThinkingBlock(params)...)
+
+	contentBlockStart := []byte(`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+	contentBlockStart, _ = sjson.SetBytes(contentBlockStart, "index", params.BlockIndex)
+	output = translatorcommon.AppendSSEEventBytes(output, "content_block_start", contentBlockStart, 2)
+	params.TextBlockOpen = true
+	return output
+}
+
+func closeCodexTextBlockIfOpen(params *ConvertCodexResponseToClaudeParams, output []byte) []byte {
+	if !params.TextBlockOpen {
+		return output
+	}
+	contentBlockStop := []byte(`{"type":"content_block_stop","index":0}`)
+	contentBlockStop, _ = sjson.SetBytes(contentBlockStop, "index", params.BlockIndex)
+	output = translatorcommon.AppendSSEEventBytes(output, "content_block_stop", contentBlockStop, 2)
+	params.TextBlockOpen = false
+	params.BlockIndex++
+	return output
 }
 
 func finalizeCodexThinkingBlock(params *ConvertCodexResponseToClaudeParams) []byte {
